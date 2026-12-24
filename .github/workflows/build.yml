@@ -1,28 +1,27 @@
-name: Build and Deploy
+name: Build GitBook
 
 on:
   push:
-    branches:
-      - master
-
+    branches: ['**']
   pull_request:
-    branches:
-      - master
 
 permissions:
   contents: write
 
 jobs:
   build:
-    if: github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'seenical-language-upgrade-'))
+    if: >-
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+      || (github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch)
     runs-on: ubuntu-latest
     concurrency:
       group: build-lock-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
 
     steps:
+    # The official template only builds. Generated sites deploy on default-branch pushes.
     - name: Register site build
-      if: github.event_name == 'push' && github.repository != 'maxim-top/seenical-gitbook'
+      if: github.event_name == 'push' && github.repository != 'lanying-ai/seenical-gitbook'
       continue-on-error: true
       run: |
         jq -n --arg repo "$GITHUB_REPOSITORY" --argjson run "$GITHUB_RUN_ID" \
@@ -32,26 +31,27 @@ jobs:
           'https://connector.lanyingim.com/grow_ai/site_build'
 
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
       with:
         fetch-depth: 0
         submodules: 'true'
 
     - run: git tag --list
     - name: Setup Node.js
-      uses: actions/setup-node@v3
+      uses: actions/setup-node@v6
       with:
-        node-version: '10'
+        node-version: '10.24.1'
+        package-manager-cache: false
 
     - name: Restore GitBook CLI
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: .gitbook-cli
         key: seenical-gitbook-cli-${{ runner.os }}-node10-2.3.2
 
     - name: Restore GitBook dependencies
       id: gitbook-dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           ~/.gitbook
@@ -74,15 +74,48 @@ jobs:
         SEENICAL_PREVIEW_BUILD: ${{ github.event_name == 'pull_request' && '1' || '0' }}
       run: make package
 
-    - name: Save preview for review
-      if: github.event_name == 'pull_request'
-      uses: actions/upload-artifact@v4
+    - name: Compare published HTML paths
+      if: >-
+        (github.event_name == 'pull_request' && startsWith(github.head_ref, 'seenical-kb-v1-'))
+        || (github.event_name == 'push' && github.event.head_commit.message == 'Upgrade Seenical knowledge base template to v1')
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        SEENICAL_PREVIEW_BUILD: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      run: |
+        # Build the old site with its own Makefile and the same installed plugins.
+        old="$RUNNER_TEMP/previous-site"
+        git worktree add --detach "$old" "$BASE_SHA"
+        if [ -d node_modules ]; then ln -s "$PWD/node_modules" "$old/node_modules"; fi
+        make -C "$old" package
+        python3 - "$old/book.tar.gz" book.tar.gz <<'PY'
+        import sys
+        import tarfile
+
+        def pages(path):
+            with tarfile.open(path, 'r:gz') as archive:
+                return {item.name for item in archive if item.isfile()
+                        and item.name.lower().endswith(('.html', '.htm', '.xhtml'))}
+
+        before, after = map(pages, sys.argv[1:])
+        if not before or not after:
+            sys.exit('Missing website pages. Check the build results before upgrading.')
+        missing = sorted(before - after)
+        if missing:
+            for path in missing[:50]:
+                print('Missing page:', ascii(path))
+            sys.exit(f'Upgrade would remove {len(missing)} published pages. Check SUMMARY.md and article visibility.')
+        print(f'All {len(before)} existing page paths are preserved.')
+        PY
+
+    - name: Save static website
+      uses: actions/upload-artifact@v6
       with:
-        name: seenical-site-preview
+        name: ${{ github.event_name == 'pull_request' && 'seenical-site-preview' || 'gitbook-site' }}
         path: book.tar.gz
+        if-no-files-found: error
 
     - name: Determine last tag
-      if: github.event_name == 'push'
+      if: github.event_name == 'push' && github.repository != 'lanying-ai/seenical-gitbook'
       id: last_tag_commit
       run: |
         set -x
@@ -111,7 +144,7 @@ jobs:
         echo "COMMIT_HASH=${COMMIT_HASH}" >> $GITHUB_ENV
 
     - name: Create Release
-      if: github.event_name == 'push'
+      if: github.event_name == 'push' && github.repository != 'lanying-ai/seenical-gitbook'
       uses: ncipollo/release-action@v1
       with:
         artifacts: "book.tar.gz"
@@ -119,7 +152,7 @@ jobs:
         commit: ${{ env.COMMIT_HASH }}
 
     - name: Request site deployment
-      if: github.event_name == 'push' && github.repository != 'maxim-top/seenical-gitbook'
+      if: github.event_name == 'push' && github.repository != 'lanying-ai/seenical-gitbook'
       run: |
         payload=$(jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$NEW_TAG" \
           '{status:"ok", repository:$repo, release:$tag, return_deployment_id:true}')
@@ -144,7 +177,10 @@ jobs:
 
   report_incomplete_build:
     needs: build
-    if: always() && github.event_name == 'push' && github.repository != 'maxim-top/seenical-gitbook' && (needs.build.result == 'failure' || needs.build.result == 'cancelled')
+    if: >-
+      always() && github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+      && github.repository != 'lanying-ai/seenical-gitbook'
+      && (needs.build.result == 'failure' || needs.build.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
     - name: Notify Connector to check the build result
